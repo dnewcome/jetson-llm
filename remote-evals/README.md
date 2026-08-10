@@ -31,8 +31,12 @@ Evals are bursty and short. That's the profile rental wins decisively:
 ```bash
 pip install modal
 modal setup                                        # links your Modal account (browser)
-modal secret create huggingface-secret HF_TOKEN=hf_...   # optional: gated/private models
+modal secret create huggingface-secret HF_TOKEN=hf_...   # only for gated/private models
 ```
+
+Public models (including the smoke default) need no token. For a **gated/private** model,
+create the secret above, then opt in per run with `HF_SECRET=1 modal run ...` — the token is
+attached only when you ask, so a missing secret can never abort a public-model run.
 
 ## Run (from the repo root)
 

@@ -31,6 +31,7 @@ Usage (from the repo root):
     modal run remote-evals/modal_app.py --workload quality  --model Qwen/Qwen2.5-3B-Instruct --tasks arc_easy,gsm8k --limit 200
     modal run remote-evals/modal_app.py --workload quantize --model <hf-id> --gpu A100-80GB --gguf-type Q4_K_M
 """
+import os
 import json
 import datetime
 from pathlib import Path
@@ -54,13 +55,13 @@ CACHE = "/cache"                 # volume mount point inside the container
 HF_HOME = f"{CACHE}/hf"          # HF cache (weights) lives on the volume
 GGUF_DIR = f"{CACHE}/gguf"       # quantized artifacts land here
 
-# Optional HF token for gated/private models. Public models work without it; if you skip
-# `modal secret create huggingface-secret ...`, this falls back to an empty secret so the
-# app still imports and public-model runs still work.
-try:
-    hf_secret = modal.Secret.from_name("huggingface-secret")
-except Exception:
-    hf_secret = modal.Secret.from_dict({})
+# Optional HF token for gated/private models. `modal.Secret.from_name` is LAZY — it does not
+# fail until the app runs, so a try/except here catches nothing and the app aborts at launch
+# with NotFoundError. Instead, only attach the secret when you explicitly ask for it:
+#   1) create it once:  modal secret create huggingface-secret HF_TOKEN=hf_...
+#   2) opt in per run:   HF_SECRET=1 modal run ... --workload smoke --model <gated-id>
+# Public models (including the smoke default) need no token, so the default is no secret.
+hf_secrets = [modal.Secret.from_name("huggingface-secret")] if os.environ.get("HF_SECRET") else []
 
 # vLLM image: serves smoke / perf / quality. vLLM pins its own compatible transformers, so
 # don't install transformers separately here — let vLLM own it.
@@ -71,7 +72,10 @@ vllm_image = (
         f"lm-eval=={LM_EVAL_VERSION}",   # detects the installed vLLM at runtime
         "hf_transfer",
     )
-    .env({"HF_HOME": HF_HOME, "HF_HUB_ENABLE_HF_TRANSFER": "1"})
+    # VLLM_USE_FLASHINFER_SAMPLER=0: vLLM 0.26 defaults its sampler to flashinfer, which
+    # JIT-compiles a CUDA kernel at warmup and needs `nvcc` — absent from this slim image.
+    # Force the native PyTorch top-k/top-p sampler instead (no JIT, same eval numbers).
+    .env({"HF_HOME": HF_HOME, "HF_HUB_ENABLE_HF_TRANSFER": "1", "VLLM_USE_FLASHINFER_SAMPLER": "0"})
 )
 
 # Quant image: builds llama.cpp's `llama-quantize` and carries the convert deps. The GGUF
@@ -94,21 +98,31 @@ quant_image = (
 
 # Every function mounts the weight cache and the (optional) HF token. Per-function `timeout`
 # is a hard cap so a hung run can't bill forever.
-COMMON = dict(volumes={CACHE: weights}, secrets=[hf_secret])
+COMMON = dict(volumes={CACHE: weights}, secrets=hf_secrets)
 
 
 @app.function(image=vllm_image, gpu="L4", timeout=30 * 60, **COMMON)
 def smoke(model: str, prompt: str = "Hello, what can you help me with?"):
-    """Does it load in the serving engine and generate? The cheapest 'is this real' check."""
+    """Does it load in the serving engine and generate a coherent reply? Cheapest 'is this real' check."""
     import time
     from vllm import LLM, SamplingParams
+    from transformers import AutoTokenizer
 
     t0 = time.time()
     llm = LLM(model=model, enforce_eager=True, max_model_len=4096)
     load_s = time.time() - t0
 
+    # Apply the chat template so an instruct model *answers* instead of continuing raw text.
+    # Guarded: base models without a chat template fall back to the raw prompt.
+    tok = AutoTokenizer.from_pretrained(model)
+    text = prompt
+    if getattr(tok, "chat_template", None):
+        text = tok.apply_chat_template(
+            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
+        )
+
     t1 = time.time()
-    out = llm.generate([prompt], SamplingParams(max_tokens=32, temperature=0.0))
+    out = llm.generate([text], SamplingParams(max_tokens=64, temperature=0.0))
     gen_s = time.time() - t1
 
     weights.commit()  # persist any freshly-downloaded weights to the volume
